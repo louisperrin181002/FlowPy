@@ -195,7 +195,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("FlowPy")
     app.setOrganizationName("FlowPy")
-    app.setApplicationVersion("1.1.0")
+    app.setApplicationVersion("1.6.0")
     if os.path.exists(ICON_PATH):
         app.setWindowIcon(QIcon(ICON_PATH))
 

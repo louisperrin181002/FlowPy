@@ -2688,7 +2688,7 @@ class MainWindow(QMainWindow):
     def _show_about(self):
         QMessageBox.about(
             self, "About FlowPy",
-            "<b>FlowPy 1.0</b> — Open-source Flow Cytometry Analysis<br><br>"
+            "<b>FlowPy 1.6.0</b> — Open-source Flow Cytometry Analysis<br><br>"
             "Features: FCS loading, interactive gating (polygon, rectangle, "
             "ellipse, quadrant, range), compensation matrix editor, "
             "hierarchical gate tree, statistics table with CSV export, "
