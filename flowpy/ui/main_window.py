@@ -45,7 +45,7 @@ from PyQt6.QtWidgets import (
     QListWidget, QListWidgetItem, QPushButton, QLabel, QToolBar,
     QFileDialog, QMessageBox, QStatusBar, QDockWidget, QTabWidget,
     QMenuBar, QMenu, QApplication, QDialog, QInputDialog, QToolButton,
-    QFormLayout, QDoubleSpinBox, QDialogButtonBox,
+    QFormLayout, QDoubleSpinBox, QDialogButtonBox, QProgressDialog,
 )
 from PyQt6.QtCore import Qt, QSettings, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QAction, QKeySequence, QColor, QIcon, QDesktopServices
@@ -69,6 +69,10 @@ from .batch_dialogs import (
     PasteGatesDialog,
 )
 from .gate_editor import EditGateDialog, BooleanGateDialog
+from .fcs_io_dialogs import (
+    ExportFcsDialog, ConcatDialog, WroteFilesDialog, _progress_callback,
+)
+from .comp_controls_dialog import CompControlsDialog, ApplyMatrixDialog
 from . import analysis_dialogs as adlg
 from . import theme
 
@@ -77,7 +81,7 @@ from ..core.gates import (
     Gate, EllipseGate, RangeGate, BooleanGate, next_gate_color,
     can_refit, refit, refit_error,
 )
-from ..core import protocol, analysis
+from ..core import protocol, analysis, fcs_writer
 from .errors import show_error
 
 #: Snapshots kept per sample. Each is the gate tree as plain data, not
@@ -313,6 +317,8 @@ class MainWindow(QMainWindow):
                          QKeySequence("Ctrl+Alt+V"))
         edit_m.addSeparator()
         self._add_action(edit_m, "Compensation…", self._open_compensation)
+        self._add_action(edit_m, "Calculate Compensation from Controls…",
+                         self._comp_from_controls)
         self._add_action(edit_m, "Remove Compensation",
                          self._remove_compensation)
 
@@ -357,6 +363,8 @@ class MainWindow(QMainWindow):
         an_m.addSeparator()
         self._add_action(an_m, "Derived Parameters (Ratios, Formulas)…",
                          self._derived_parameters)
+        self._add_action(an_m, "Concatenate Samples…",
+                         self._concatenate_samples)
         an_m.addSeparator()
         self._add_action(an_m, "UMAP / t-SNE…", self._run_dimred)
         self._add_action(an_m, "Clustering…", self._run_clustering)
@@ -569,6 +577,7 @@ class MainWindow(QMainWindow):
         res.addSeparator()
         res.addAction("PDF and SVG are vector: sharp at any size").setEnabled(False)
         m.addSeparator()
+        self._add_action(m, "Populations as FCS Files…", self._export_fcs)
         self._add_action(m, "This Sample's Statistics Table (CSV)…",
                          self._export_stats)
         self._add_action(m, "FlowJo Workspace (.wsp)…", self._export_wsp)
@@ -1480,6 +1489,161 @@ class MainWindow(QMainWindow):
             return
         self._current_sample.remove_compensation()
         self._recompute_all_masks()
+
+    def _comp_from_controls(self):
+        """Measure a spillover matrix from single-stain controls, review
+        it, and apply it to the chosen samples."""
+        if not self._samples:
+            QMessageBox.information(
+                self, "Compensation from Controls",
+                "Load the single-stain controls first — one tube per "
+                "fluorochrome, and an unstained control if you have one.")
+            return
+        # Every sample is offered as a possible control, so all of them
+        # need their events before the dialog can guess which channel a
+        # tube stains or measure anything.
+        if not self._ensure_loaded(self._samples,
+                                   "Reading the samples…"):
+            return
+        usable = [s for s in self._samples if not s.load_error]
+        if not usable:
+            return
+        dlg = CompControlsDialog(usable, self._current_sample, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        matrix = dlg.matrix()
+        if matrix is None:
+            return
+        pick = ApplyMatrixDialog(usable, matrix, self)
+        if pick.exec() != QDialog.DialogCode.Accepted:
+            return
+        targets = pick.selected_samples()
+        if not targets:
+            return
+        for s in targets:
+            s.apply_compensation(matrix)
+            # Every gate on the sample now sees different numbers, so the
+            # masks it cached are stale — not only the current sample's.
+            if s.gates:
+                s.gate_masks = protocol.compute_masks(s, s.gates)
+        self._recompute_all_masks()
+        self._schedule_autosave()
+        report = dlg.report()
+        measured = sum(1 for c in report.controls if c.separation > 0)
+        self._statusbar.showMessage(
+            f"Compensation from {measured} control(s) applied to "
+            f"{len(targets)} sample(s)", 8000)
+        if report.warnings:
+            QMessageBox.warning(
+                self, "Compensation from Controls",
+                "The matrix was applied. Worth knowing:\n\n"
+                + "\n\n".join(report.warnings[:8]))
+
+    # ------------------------------------------------------------------
+    # Writing FCS files
+    # ------------------------------------------------------------------
+
+    def _export_fcs(self):
+        """Write gated populations as new FCS files."""
+        if not self._samples:
+            QMessageBox.information(self, "Export Populations as FCS",
+                                    "Load an FCS file first.")
+            return
+        # The population being looked at is the one almost always wanted,
+        # so it is the one ticked when the dialog opens.
+        shown = self._gate_by_id(self._selected_gate_id)
+        dlg = ExportFcsDialog(self._samples, self._current_sample,
+                              protocol.population_path(shown) if shown
+                              else "All Events", self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        p = dlg.params()
+        if not self._ensure_loaded(p["samples"], "Reading the samples…"):
+            return
+        samples = [s for s in p["samples"] if not s.load_error]
+        if not samples:
+            return
+        prog = QProgressDialog("Writing…", "Cancel", 0, 100, self)
+        prog.setWindowTitle("Export Populations as FCS")
+        prog.setWindowModality(Qt.WindowModality.WindowModal)
+        prog.setMinimumDuration(0)
+        try:
+            rep = fcs_writer.export_populations(
+                samples, p["populations"], p["out_dir"],
+                channels=p["channels"], compensated=p["compensated"],
+                template=p["template"],
+                progress=_progress_callback(prog))
+        except Exception as exc:
+            prog.close()
+            show_error(self, "Export Populations as FCS", exc)
+            return
+        prog.close()
+        if not rep.written and not rep.skipped:
+            return
+        lines = [f"{f.path}    {f.n_events:,} events" for f in rep.written]
+        WroteFilesDialog(
+            "Export Populations as FCS",
+            f"<b>{len(rep.written)} file(s)</b>, {rep.n_events:,} events, "
+            + ("compensated." if p["compensated"]
+               else "uncompensated, with the spillover matrix attached."),
+            lines, rep.skipped, p["out_dir"], self).exec()
+        self._statusbar.showMessage(
+            f"Wrote {len(rep.written)} FCS file(s) to {p['out_dir']}", 8000)
+
+    def _concatenate_samples(self):
+        """Write several samples into one file, with a SampleID channel."""
+        if len(self._samples) < 2:
+            QMessageBox.information(
+                self, "Concatenate Samples",
+                "Load at least two samples to concatenate.")
+            return
+        dlg = ConcatDialog(self._samples, self._current_sample, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        p = dlg.params()
+        if not self._ensure_loaded(p["samples"], "Reading the samples…"):
+            return
+        samples = [s for s in p["samples"] if not s.load_error]
+        if len(samples) < 2:
+            QMessageBox.warning(self, "Concatenate Samples",
+                                "Fewer than two samples could be read.")
+            return
+        prog = QProgressDialog("Concatenating…", "Cancel", 0, 100, self)
+        prog.setWindowTitle("Concatenate Samples")
+        prog.setWindowModality(Qt.WindowModality.WindowModal)
+        prog.setMinimumDuration(0)
+        try:
+            rep = fcs_writer.concatenate(
+                samples, p["path"], population=p["population"],
+                channels=p["channels"], compensated=p["compensated"],
+                per_sample=p["per_sample"],
+                add_sample_id=p["add_sample_id"],
+                progress=_progress_callback(prog))
+        except InterruptedError:
+            prog.close()
+            return
+        except Exception as exc:
+            prog.close()
+            show_error(self, "Concatenate Samples", exc)
+            return
+        prog.close()
+
+        lines = [f"{r.sample_id:>4}   {r.sample}    {r.taken:,} of "
+                 f"{r.available:,} events" for r in rep.rows]
+        if rep.dropped_channels:
+            lines += ["", "Channels left out (not in every sample): "
+                      + ", ".join(rep.dropped_channels)]
+        WroteFilesDialog(
+            "Concatenate Samples",
+            f"<b>{rep.n_events:,} events</b> from {len(rep.rows)} samples "
+            f"written to<br>{rep.path}"
+            + ("<br><br>Gate or colour on <b>SampleID</b> to get one sample "
+               "back." if p["add_sample_id"] else ""),
+            lines, rep.skipped, rep.path, self).exec()
+        if p["open_after"]:
+            self.load_fcs_files([rep.path])
+        self._statusbar.showMessage(
+            f"Concatenated {len(rep.rows)} samples into {rep.path}", 8000)
 
     def _recompute_all_masks(self):
         """Recompute all gate masks after compensation change."""

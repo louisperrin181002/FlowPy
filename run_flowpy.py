@@ -92,6 +92,60 @@ def selftest() -> int:
         roots, _ = flowjo_io.import_gatingml(xml, s)
         checks["flowkit"] = (len(report.counts) == 1
                              and not report.mismatches and len(roots) == 1)
+    # Writing FCS: a gated population out and back, and two samples
+    # concatenated. Checked here because create_fcs is the one FlowIO
+    # entry point reading never touches, so a packaging problem with it
+    # would otherwise surface the first time someone exports.
+    from flowpy.core import fcs_writer
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "selftest.fcs")
+        with open(path, "wb") as fh:
+            flowio.create_fcs(fh, (x * 1000).astype(np.float32).ravel(),
+                              ["FSC-A", "SSC-A", "FL1-A", "FL2-A"])
+        a, b = Sample(path), Sample(path)
+        a.gates = [RectangleGate("Pop", "FSC-A", "SSC-A", 3000, 9000,
+                                 3000, 9000)]
+        a.gate_masks = protocol.compute_masks(a, a.gates)
+        mask = a.gate_masks[a.gates[0].gate_id]
+        n_in = int(mask.sum())
+        rep = fcs_writer.export_populations([a], ["Pop"], tmp)
+        out = Sample(rep.written[0].path)
+        cat = os.path.join(tmp, "cat.fcs")
+        cr = fcs_writer.concatenate([a, b], cat, per_sample=400)
+        back = Sample(cat)
+        sid = back.column(fcs_writer.SAMPLE_ID)
+        checks["fcs_write"] = (
+            n_in > 0 and out.n_events == n_in
+            and np.allclose(out.column("FL1-A"),
+                            a.data.loc[mask, "FL1-A"].to_numpy(), rtol=1e-5)
+            and cr.n_events == 800 and back.n_events == 800
+            and int((sid == 1).sum()) == 400)
+
+    # A spillover matrix measured back off data it was mixed into.
+    from flowpy.core import comp_controls
+    with tempfile.TemporaryDirectory() as tmp:
+        spill = np.array([[1.0, 0.25], [0.10, 1.0]])
+        rng2 = np.random.default_rng(7)
+        controls = []
+        for k, ch in enumerate(["FL1-A", "FL2-A"]):
+            y = np.column_stack([
+                rng2.normal(50000, 8000, 20000),
+                rng2.normal(40000, 7000, 20000),
+                np.abs(rng2.normal(100, 50, 20000)),
+                np.abs(rng2.normal(80, 40, 20000))])
+            on = rng2.random(20000) < 0.5
+            y[on, 2 + k] += rng2.lognormal(np.log(20000), 0.25, int(on.sum()))
+            y[:, 2:] = y[:, 2:] @ spill
+            p_ = os.path.join(tmp, f"ctl{k}.fcs")
+            with open(p_, "wb") as fh:
+                flowio.create_fcs(fh, y.astype(np.float32).ravel(),
+                                  ["FSC-A", "SSC-A", "FL1-A", "FL2-A"])
+            controls.append((Sample(p_), ch))
+        got = comp_controls.matrix_from_controls(controls,
+                                                ["FL1-A", "FL2-A"])
+        checks["comp_controls"] = np.allclose(got.matrix.matrix, spill,
+                                              atol=0.02)
+
     # group comparison tests (scipy.stats) and spectral detector detection
     from flowpy.core import groups, spectral
     _name, p = groups.compare({"a": x[:500, 2], "b": x[500:1000, 2]},
