@@ -28,7 +28,7 @@ the ones the core produces alone.
 | Task | Library |
 |---|---|
 | Reading FCS 2.0 / 3.0 / 3.1 | **FlowIO** |
-| Logicle transform, compensation, spectral OLS unmixing | **FlowUtils** (reference C code) |
+| Logicle transform, compensation | **FlowUtils** (reference C code) |
 | FlowJo `.wsp` and Gating-ML 2.0 import/export; independent recount of gates | **FlowKit** (validated against the Gating-ML 2.0 compliance tests) |
 | FlowSOM clustering | **FlowSOM** (official Python port, saeyslab) |
 | UMAP / t-SNE, k-means, Gaussian mixtures | **umap-learn**, **scikit-learn** |
@@ -121,9 +121,17 @@ Robust SD follows FlowJo: half the 15.87–84.13 percentile spread.
 * **Auto Gate on Current Plot…** — finds populations on the 2-D plot shown
   (Gaussian mixture) and draws a rotated ellipse gate around each.
 * **Spectral Unmixing…** — mark an unstained control, single-stain controls
-  and the samples to unmix; ordinary least squares (FlowUtils) adds one
-  `<fluor> (unmixed)` channel per fluorochrome. OLS only: no
-  autofluorescence extraction or weighted unmixing.
+  and the samples to unmix; adds one `<fluor> (unmixed)` channel per
+  fluorochrome. Two methods: **weighted least squares** (default; each
+  detector weighted by 1 / its noise, which grows with the signal — floor
+  and growth are learnt from the sample's own residuals, no calibration
+  needed) or **ordinary least squares**. Autofluorescence: **fitted per
+  cell** as one more signature (default; adds an `Autofluorescence
+  (unmixed)` channel), **subtracted** as one fixed unstained spectrum, or
+  **none**. Works on conventional cytometers too: with one detector per
+  dye it gives the same result as compensation. Checked on simulated cells
+  with known dye amounts (`tests/test_unmixing.py`,
+  `tests/test_unmix_gui.py`).
 
 Computed channels are saved in the workspace file.
 

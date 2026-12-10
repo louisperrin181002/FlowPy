@@ -19,6 +19,8 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
 from ..core.analysis import CLUSTER_METHODS, COVERAGE
+from ..core.analysis import (UNMIX_OLS, UNMIX_WLS, AF_FIT, AF_SUBTRACT,
+                             AF_NONE, AF_NAME)
 
 
 # ---------------------------------------------------------------------------
@@ -334,12 +336,15 @@ class UnmixDialog(QDialog):
         self.resize(760, 560)
         self._samples = samples
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel(
-            "Ordinary least-squares unmixing. Each single-stain control "
-            "gives a fluorochrome signature (median spectrum of its "
-            "brightest 5% of events, minus the unstained control); every "
-            "sample marked <b>Unmix</b> gets one new channel per "
-            "fluorochrome."))
+        intro = QLabel(
+            "Each single-stain control gives a fluorochrome signature "
+            "(median spectrum of its brightest 5% of events, minus the "
+            "unstained control); every sample marked <b>Unmix</b> gets one "
+            "new channel per fluorochrome. Works on spectral and on "
+            "conventional cytometers: with one detector per fluorochrome "
+            "it gives the same result as compensation.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
 
         self._table = QTableWidget(len(samples), 3)
         self._table.setHorizontalHeaderLabels(["Sample", "Role",
@@ -371,6 +376,32 @@ class UnmixDialog(QDialog):
         dets = [c for c in common if c in samples[0].fluorescence]
         self._dets = ChannelChecklist(common, dets)
         lay.addWidget(self._dets, 1)
+
+        opts = QFormLayout()
+        self._method = QComboBox()
+        self._method.addItem("Weighted least squares (WLS) — recommended",
+                             UNMIX_WLS)
+        self._method.addItem("Ordinary least squares (OLS)", UNMIX_OLS)
+        self._method.setToolTip(
+            "WLS weights each detector by 1 / its expected noise, which "
+            "grows with the signal: bright detectors stop dominating the "
+            "fit, so less of their noise spreads into the other "
+            "fluorochromes. OLS treats every detector the same. WLS "
+            "assumes the model explains everything but noise, so pair it "
+            "with fitting autofluorescence per cell.")
+        opts.addRow("Method:", self._method)
+        self._af = QComboBox()
+        self._af.addItem("Fit per cell, as its own channel", AF_FIT)
+        self._af.addItem("Subtract one fixed spectrum", AF_SUBTRACT)
+        self._af.addItem("None", AF_NONE)
+        self._af.setToolTip(
+            "Fit per cell: the unstained spectrum is one more signature, "
+            "so each cell gets its own amount of autofluorescence removed "
+            "(and an 'Autofluorescence (unmixed)' channel). Subtract: the "
+            "same unstained median is removed from every cell. Both need "
+            "an unstained control.")
+        opts.addRow("Autofluorescence:", self._af)
+        lay.addLayout(opts)
         lay.addWidget(_buttons(self, "Unmix"))
 
     def _accept(self):
@@ -406,8 +437,20 @@ class UnmixDialog(QDialog):
         names = [n for _, n in controls]
         if len(set(names)) != len(names):
             raise ValueError("Fluorochrome names must be different.")
+        af = self._af.currentData()
+        if af != AF_NONE and unstained is None:
+            raise ValueError("Autofluorescence correction needs an unstained "
+                             "control — mark one, or choose 'None'.")
+        if af == AF_FIT and len(dets) < len(controls) + 1:
+            raise ValueError(f"Fitting autofluorescence adds a signature: "
+                             f"{len(controls) + 1} need at least as many "
+                             f"detectors (ticked: {len(dets)}).")
+        if AF_NAME in names:
+            raise ValueError(f"'{AF_NAME}' is reserved for the "
+                             "autofluorescence channel.")
         return dict(unstained=unstained, controls=controls, targets=targets,
-                    detectors=dets)
+                    detectors=dets, method=self._method.currentData(),
+                    af=af)
 
     def params(self) -> dict:
         return self._result

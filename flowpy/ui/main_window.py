@@ -2571,29 +2571,45 @@ class MainWindow(QMainWindow):
             return
 
         def work():
-            bg = (analysis.background_spectrum(p["unstained"], dets)
-                  if p["unstained"] is not None else None)
+            un = p["unstained"]
+            bg = (analysis.background_spectrum(un, dets)
+                  if un is not None else None)
+            # Controls always lose the unstained background, so their
+            # signatures hold the dye alone.
             sigs = np.vstack([analysis.control_signature(c, dets, bg)
                               for c, _ in p["controls"]])
-            return sigs, [(t, analysis.unmix(t, dets, sigs, bg))
-                          for t in p["targets"]]
+            af = (analysis.af_signature(un, dets)
+                  if p["af"] == analysis.AF_FIT else None)
+            # Fitting AF: the unstained spectrum is in the model, so it is
+            # not also subtracted from the samples.
+            sample_bg = bg if p["af"] == analysis.AF_SUBTRACT else None
+            return sigs, af, [(t, analysis.unmix(
+                t, dets, sigs, sample_bg, method=p["method"], af=af))
+                for t in p["targets"]]
         try:
-            sigs, results = adlg.run_busy(self, "Unmixing…", work)
+            sigs, af, results = adlg.run_busy(self, "Unmixing…", work)
         except Exception as exc:
             show_error(self, "Spectral Unmixing", exc)
             return
-        names = [n for _, n in p["controls"]]
+        names = [n for _, n in p["controls"]] + \
+            ([analysis.AF_NAME] if af is not None else [])
         for t, abund in results:
             for j, n in enumerate(names):
                 t.add_derived(f"{n} (unmixed)", abund[:, j],
                               fluorescence=True)
         if self._current_sample is not None:
             self._derived_added()
-        cond = np.linalg.cond(sigs)
+        cond = np.linalg.cond(sigs if af is None else np.vstack([sigs, af]))
+        how = ("weighted least squares" if p["method"] == analysis.UNMIX_WLS
+               else "ordinary least squares")
+        how += {analysis.AF_FIT: ", autofluorescence fitted per cell",
+                analysis.AF_SUBTRACT: ", fixed autofluorescence subtracted",
+                analysis.AF_NONE: ", no autofluorescence correction"}[p["af"]]
         QMessageBox.information(
             self, "Spectral Unmixing",
             f"Added {len(names)} unmixed channels to {len(results)} "
-            f"sample(s): {', '.join(n + ' (unmixed)' for n in names)}."
+            f"sample(s) ({how}): "
+            f"{', '.join(n + ' (unmixed)' for n in names)}."
             + ("\n\nWarning: some signatures are very similar (condition "
                f"number {cond:.0f}); those fluorochromes will be hard to "
                "separate." if cond > 100 else ""))
@@ -2688,7 +2704,7 @@ class MainWindow(QMainWindow):
     def _show_about(self):
         QMessageBox.about(
             self, "About FlowPy",
-            "<b>FlowPy 1.6.0</b> — Open-source Flow Cytometry Analysis<br><br>"
+            "<b>FlowPy 1.7.0</b> — Open-source Flow Cytometry Analysis<br><br>"
             "Features: FCS loading, interactive gating (polygon, rectangle, "
             "ellipse, quadrant, range), compensation matrix editor, "
             "hierarchical gate tree, statistics table with CSV export, "

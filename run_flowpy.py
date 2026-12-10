@@ -152,6 +152,25 @@ def selftest() -> int:
                               groups.TESTS[1])
     checks["groups"] = 0 <= p < 0.05 and len(spectral.spectral_detectors(
         [f"V{i}-A" for i in range(1, 17)])) == 16
+    # Spectral unmixing: WLS (scipy nnls) with autofluorescence fitted
+    class _Fake:
+        name = "unmix"
+
+        def __init__(self, y):
+            self.y = y
+
+        def column(self, d):
+            return self.y[:, int(d)]
+    xs = np.arange(12)
+    S = np.array([np.exp(-0.5 * ((xs - c) / 2) ** 2) for c in (3, 8)])
+    af = np.full(12, 0.5)
+    amt = rng.uniform(100, 5000, (2000, 2))
+    yy = amt @ S + rng.uniform(0, 400, (2000, 1)) * af + \
+        rng.normal(0, 20, (2000, 12))
+    est = analysis.unmix(_Fake(yy), [str(i) for i in range(12)], S, None,
+                         analysis.UNMIX_WLS, af=af)
+    checks["unmix"] = est.shape == (2000, 3) and \
+        np.sqrt(np.mean((est[:, :2] - amt) ** 2)) < 60
     # Excel sample sheets / plate maps (openpyxl)
     from flowpy.core import sheets
     with tempfile.TemporaryDirectory() as tmp:
@@ -195,7 +214,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("FlowPy")
     app.setOrganizationName("FlowPy")
-    app.setApplicationVersion("1.6.0")
+    app.setApplicationVersion("1.7.0")
     if os.path.exists(ICON_PATH):
         app.setWindowIcon(QIcon(ICON_PATH))
 

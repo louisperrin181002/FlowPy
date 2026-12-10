@@ -215,8 +215,37 @@ def subsample_rows(a: np.ndarray, n: int) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Spectral unmixing (ordinary least squares)
+# Spectral unmixing (OLS or WLS, autofluorescence fitted per cell)
 # ---------------------------------------------------------------------------
+#
+# Each event's spectrum y (one value per detector) is modelled as
+#     y = background + sum_j a_j * s_j  (+ a_AF * s_AF)
+# with s_j the fluorochrome signatures from single-stain controls. The
+# a_j are found by least squares:
+#   OLS  every detector counts the same.
+#   WLS  each detector is weighted by 1 / its expected variance, which
+#        grows with the signal (photon counting is Poisson) on top of the
+#        detector's own noise floor; both are learnt from the sample's
+#        own OLS residuals.
+#        Bright detectors are noisier in absolute terms, so letting them
+#        dominate the fit (as OLS does) spreads that noise into the other
+#        fluorochromes. This is the weighting SpectroFlo and FlowJo use.
+# Autofluorescence (AF):
+#   "fit"       the unstained spectrum becomes one more signature, fitted
+#               per cell — cells with more AF get more subtracted, and the
+#               amount is kept as its own channel.
+#   "subtract"  one median unstained spectrum is subtracted from every cell.
+#   "none"      no correction.
+
+UNMIX_OLS, UNMIX_WLS = "ols", "wls"
+AF_FIT, AF_SUBTRACT, AF_NONE = "fit", "subtract", "none"
+AF_NAME = "Autofluorescence"
+
+
+def _detector_matrix(sample, detectors: list[str]) -> np.ndarray:
+    return np.column_stack([np.asarray(sample.column(d), dtype=np.float64)
+                            for d in detectors])
+
 
 def control_signature(control, detectors: list[str],
                       background: np.ndarray | None,
@@ -224,7 +253,7 @@ def control_signature(control, detectors: list[str],
     """Normalised emission signature of a single-stain control: median
     spectrum of its brightest events, minus the unstained background,
     scaled so the peak detector is 1."""
-    y = np.column_stack([control.column(d) for d in detectors])
+    y = _detector_matrix(control, detectors)
     y = y[np.all(np.isfinite(y), axis=1)]
     base = background if background is not None else np.zeros(len(detectors))
     total = (y - base).sum(axis=1)
@@ -237,19 +266,95 @@ def control_signature(control, detectors: list[str],
 
 
 def background_spectrum(unstained, detectors: list[str]) -> np.ndarray:
-    y = np.column_stack([unstained.column(d) for d in detectors])
+    y = _detector_matrix(unstained, detectors)
     return np.nanmedian(np.where(np.isfinite(y), y, np.nan), axis=0)
+
+
+def af_signature(unstained, detectors: list[str]) -> np.ndarray:
+    """Autofluorescence signature: the unstained median spectrum, scaled
+    so its peak detector is 1."""
+    sig = background_spectrum(unstained, detectors)
+    peak = np.nanmax(np.abs(sig))
+    if not np.isfinite(peak) or peak <= 0:
+        raise ValueError(f"{unstained.name}: no autofluorescence signal to "
+                         "fit — choose 'Subtract' or 'None' instead.")
+    return sig / peak
+
+
+def noise_model(y: np.ndarray, S: np.ndarray, fit: np.ndarray,
+                max_events: int = 50_000) -> tuple[np.ndarray, np.ndarray]:
+    """Per-detector noise, learnt from the data: variance = floor_d +
+    gain_d * signal, fitted to the squared residuals of an OLS fit
+    (*fit* = the OLS prediction). Photon counting makes the variance grow
+    with the signal; the floor is the detector's own noise. Learning both
+    from the sample needs no instrument calibration. Returns (floor, gain),
+    both per detector and never negative; the floor never zero."""
+    if len(y) > max_events:
+        idx = np.random.default_rng(SEED).choice(len(y), max_events,
+                                                 replace=False)
+        y, fit = y[idx], fit[idx]
+    # OLS residuals understate the noise by the share of it the fit
+    # absorbs: (detectors - signatures) / detectors on average.
+    nd, nf = S.shape[1], S.shape[0]
+    r2 = (y - fit) ** 2 * nd / max(nd - nf, 1)
+    from scipy.optimize import nnls
+    f = np.clip(fit, 0, None)
+    floor, gain = np.empty(nd), np.empty(nd)
+    for d in range(nd):
+        # Non-negative: a variance can't fall with the signal, and a
+        # negative floor would give some events a zero variance, i.e.
+        # an infinite weight.
+        X = np.column_stack([np.ones(len(f)), f[:, d]])
+        (c0, g), _ = nnls(X, r2[:, d])
+        # The floor is never below a tenth of the detector's typical
+        # squared residual, so no detector can take over the fit.
+        floor[d] = max(c0, 0.1 * float(np.median(r2[:, d])), 1e-12)
+        gain[d] = g
+    return floor, gain
+
+
+def _solve_wls(y: np.ndarray, S: np.ndarray, var: np.ndarray,
+               chunk: int = 50_000) -> np.ndarray:
+    """Per-event weighted least squares. y: events x detectors (background
+    already removed), S: signatures x detectors, var: events x detectors,
+    each detector's expected variance for that event."""
+    out = np.empty((len(y), len(S)))
+    for i in range(0, len(y), chunk):
+        w = 1.0 / var[i:i + chunk]
+        Am = np.einsum("fd,nd,gd->nfg", S, w, S)
+        b = np.einsum("fd,nd,nd->nf", S, w, y[i:i + chunk])
+        out[i:i + chunk] = np.linalg.solve(Am, b[..., None])[..., 0]
+    return out
 
 
 @_quiet
 def unmix(sample, detectors: list[str], signatures: np.ndarray,
-          background: np.ndarray | None) -> np.ndarray:
-    """Per-event abundance of each fluorochrome (events × fluors), by
-    ordinary least squares on (Y − background), using FlowUtils' OLS."""
-    from flowutils.compensate import compensate_spectral_ols
-    y = np.column_stack([sample.column(d) for d in detectors])
+          background: np.ndarray | None, method: str = UNMIX_OLS,
+          af: np.ndarray | None = None) -> np.ndarray:
+    """Per-event abundance of each fluorochrome (events x signatures, plus
+    one last column for autofluorescence when *af* is given).
+
+    *background* is subtracted first (pass None when fitting AF: the
+    unstained spectrum is then part of the model instead). *method*:
+    UNMIX_OLS, or UNMIX_WLS — OLS first, then each detector's noise is
+    learnt from the residuals (noise_model) and every event is refitted
+    with weights 1 / variance, the variance taken from the OLS fit (not
+    the raw reading, whose own noise would bias the weights)."""
+    y = _detector_matrix(sample, detectors)
     if background is not None:
         y = y - background
-    out = compensate_spectral_ols(np.ascontiguousarray(y), signatures,
-                                  list(range(len(detectors))))
-    return np.asarray(out, dtype=np.float64)[:, :len(signatures)]
+    S = np.asarray(signatures, dtype=np.float64)
+    if af is not None:
+        S = np.vstack([S, af])
+    bad = ~np.all(np.isfinite(y), axis=1)
+    y[bad] = 0.0
+    out, *_ = np.linalg.lstsq(S.T, y.T, rcond=None)
+    out = out.T
+    if method == UNMIX_WLS and len(y) > S.shape[0] + 1:
+        fit = out @ S
+        ok = ~bad
+        floor, gain = noise_model(y[ok], S, fit[ok])
+        var = floor + gain * np.clip(fit, 0, None)
+        out = _solve_wls(y, S, var)
+    out[bad] = np.nan
+    return out
